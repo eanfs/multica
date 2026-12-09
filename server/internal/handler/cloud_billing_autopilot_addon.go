@@ -104,11 +104,13 @@ func (h *Handler) proxyCloudAutopilotAddonPurchase(
 	body []byte,
 	headers http.Header,
 ) {
-	if h.CloudRuntime == nil || !h.CloudRuntime.Enabled() {
-		writeFeatureDisabled(w, "cloud_runtime_not_configured", "cloud runtime is not configured")
+	// Billing traffic must dial the billing client, never the node-runtime one:
+	// a local Fleet is a node target and must not receive subscription calls.
+	if h.CloudBilling == nil || !h.CloudBilling.Enabled() {
+		writeFeatureDisabled(w, "cloud_billing_not_configured", "cloud billing is not configured")
 		return
 	}
-	resp, err := h.CloudRuntime.Do(r.Context(), cloudruntime.Request{
+	resp, err := h.CloudBilling.Do(r.Context(), cloudruntime.Request{
 		Method:    method,
 		Path:      path,
 		Body:      body,
