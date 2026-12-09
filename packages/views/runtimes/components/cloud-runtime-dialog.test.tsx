@@ -121,7 +121,7 @@ describe("CloudRuntimeDialog", () => {
       dockerService({ provider: "ec2", specs: [], persistentStorage: false }),
     );
 
-    expect(screen.getByText("Disk size GiB")).toBeInTheDocument();
+    expect(screen.getByText("Disk size (GiB)")).toBeInTheDocument();
     expect(screen.queryByText("Persistent volume")).not.toBeInTheDocument();
     // EC2-era responses predate the capability document, so the old shapes
     // remain selectable and creation stays available.
