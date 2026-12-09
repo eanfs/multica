@@ -424,7 +424,7 @@ func TestCreateCloudWorkspaceSubscriptionCheckoutForwardsAdditionalSeats(t *test
 				Body:       []byte(`{"url":"https://checkout.stripe.test/session"}`),
 			},
 		}
-		useCloudRuntimeProxy(t, proxy)
+		useCloudBillingProxy(t, proxy)
 		req := withCloudSubscriptionWorkspace(newRequest(http.MethodPost, "/api/cloud-subscriptions/checkout-sessions", body), "owner")
 		w := httptest.NewRecorder()
 		testHandler.CreateCloudWorkspaceSubscriptionCheckout(w, req)
@@ -664,7 +664,7 @@ func TestCloudWorkspaceSeatPurchaseRejectsInvalidRequests(t *testing.T) {
 func TestCloudWorkspacePlanChangePreviewForwardsOnlyTargetPlan(t *testing.T) {
 	withFeatureFlag(t, testHandler, featureflags.BillingWorkspaceSubscriptions, true)
 	proxy := &fakeCloudRuntimeProxy{enabled: true, resp: &cloudruntime.Response{StatusCode: http.StatusOK, Body: []byte(`{"target_plan":"business"}`)}}
-	useCloudRuntimeProxy(t, proxy)
+	useCloudBillingProxy(t, proxy)
 	req := withCloudSubscriptionWorkspace(newRequest(http.MethodPost, "/api/cloud-subscriptions/plan-changes/preview", map[string]any{
 		"plan": "business", "workspace_id": "00000000-0000-0000-0000-000000000002", "interval": "year",
 	}), "admin")
@@ -682,7 +682,7 @@ func TestCloudWorkspacePlanChangePreviewForwardsOnlyTargetPlan(t *testing.T) {
 func TestCloudWorkspacePlanChangeForwardsOnlyConfirmedQuote(t *testing.T) {
 	withFeatureFlag(t, testHandler, featureflags.BillingWorkspaceSubscriptions, true)
 	proxy := &fakeCloudRuntimeProxy{enabled: true, resp: &cloudruntime.Response{StatusCode: http.StatusOK, Body: []byte(`{"plan":"pro"}`)}}
-	useCloudRuntimeProxy(t, proxy)
+	useCloudBillingProxy(t, proxy)
 	req := withCloudSubscriptionWorkspace(newRequest(http.MethodPost, "/api/cloud-subscriptions/plan-changes", map[string]any{
 		"workspace_id":                  "00000000-0000-0000-0000-000000000002",
 		"interval":                      "year",
@@ -744,7 +744,7 @@ func TestCloudWorkspacePlanChangeRejectsInvalidRequests(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			proxy := &fakeCloudRuntimeProxy{enabled: true}
-			useCloudRuntimeProxy(t, proxy)
+			useCloudBillingProxy(t, proxy)
 			body := valid()
 			tc.mutate(body)
 			req := withCloudSubscriptionWorkspace(newRequest(http.MethodPost, "/api/cloud-subscriptions/plan-changes", body), tc.role)

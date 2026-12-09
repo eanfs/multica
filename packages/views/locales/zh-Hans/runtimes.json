@@ -317,7 +317,6 @@
     },
     "fields": {
       "name": "名称",
-      "instance_type": "实例规格",
       "region": "区域",
       "disk_size": "磁盘大小（GiB）",
       "image_id": "镜像 ID（AMI）",
