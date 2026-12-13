@@ -1,20 +1,15 @@
 import type { ReactNode } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
-import { setApiInstance } from "@multica/core/api";
 import { I18nProvider } from "@multica/core/i18n/react";
 import { agentTaskSnapshotOptions } from "@multica/core/agents";
 import { chatSessionsOptions } from "@multica/core/chat/queries";
-import {
-  EMPTY_CLOUD_RUNTIME_SERVICE,
-  runtimeProfileListOptions,
-  type CloudRuntimeService,
-} from "@multica/core/runtimes";
+import { runtimeProfileListOptions } from "@multica/core/runtimes";
 import { qoderOptions, type QoderConnection } from "@multica/core/runtimes/qoder";
 import { runtimeListOptions } from "@multica/core/runtimes/queries";
-import type { AgentRuntime } from "@multica/core/types";
+import type { Agent, AgentRuntime } from "@multica/core/types";
 import {
   agentListOptions,
   memberListOptions,
@@ -23,11 +18,6 @@ import enCommon from "../../locales/en/common.json";
 import enLayout from "../../locales/en/layout.json";
 import enRuntimes from "../../locales/en/runtimes.json";
 import { RuntimesPage } from "./runtimes-page";
-
-const { getCloudRuntimeService, listCloudRuntimeNodes } = vi.hoisted(() => ({
-  getCloudRuntimeService: vi.fn(),
-  listCloudRuntimeNodes: vi.fn(),
-}));
 
 const TEST_RESOURCES = {
   en: { common: enCommon, layout: enLayout, runtimes: enRuntimes },
@@ -42,6 +32,8 @@ vi.mock("@multica/core/auth", () => ({
 vi.mock("@multica/core/paths", () => ({
   useWorkspacePaths: () => ({
     runtimeDetail: (id: string) => `/runtimes/${id}`,
+    runtimeSettings: (machineId: string, id: string) =>
+      `/runtimes/${machineId}/runtime/${id}`,
   }),
   useRequiredWorkspaceSlug: () => "workspace-test",
 }));
@@ -89,6 +81,34 @@ function makeRuntime(overrides: Partial<AgentRuntime> = {}): AgentRuntime {
   };
 }
 
+function makeAgent(overrides: Partial<Agent> = {}): Agent {
+  return {
+    id: "agent-1",
+    workspace_id: WS,
+    runtime_id: "rt-claude",
+    name: "Agent",
+    description: "",
+    instructions: "",
+    avatar_url: null,
+    runtime_mode: "local",
+    runtime_config: {},
+    custom_args: [],
+    visibility: "private",
+    permission_mode: "private",
+    invocation_targets: [],
+    status: "idle",
+    max_concurrent_tasks: 1,
+    model: "",
+    owner_id: "user-1",
+    skills: [],
+    created_at: new Date(NOW - 60_000).toISOString(),
+    updated_at: new Date(NOW - 60_000).toISOString(),
+    archived_at: null,
+    archived_by: null,
+    ...overrides,
+  };
+}
+
 function qoder(overrides: Partial<QoderConnection> = {}): QoderConnection {
   return {
     configured: false,
@@ -111,28 +131,22 @@ function qoder(overrides: Partial<QoderConnection> = {}): QoderConnection {
 
 function renderPage({
   runtimes = [makeRuntime()],
+  agents = [],
   connection = qoder(),
   desktop = false,
-  service = EMPTY_CLOUD_RUNTIME_SERVICE,
 }: {
   /** `null` leaves the runtime list unseeded, so the page renders loading. */
   runtimes?: AgentRuntime[] | null;
+  agents?: Agent[];
   connection?: QoderConnection;
   desktop?: boolean;
-  service?: CloudRuntimeService;
 } = {}) {
-  getCloudRuntimeService.mockResolvedValue(service);
-  listCloudRuntimeNodes.mockResolvedValue([]);
-  setApiInstance({
-    getCloudRuntimeService,
-    listCloudRuntimeNodes,
-  } as unknown as Parameters<typeof setApiInstance>[0]);
   const qc = new QueryClient({
     defaultOptions: { queries: { retry: false, staleTime: Infinity } },
   });
   if (runtimes) qc.setQueryData(runtimeListOptions(WS).queryKey, runtimes);
   qc.setQueryData(runtimeProfileListOptions(WS).queryKey, []);
-  qc.setQueryData(agentListOptions(WS).queryKey, []);
+  qc.setQueryData(agentListOptions(WS).queryKey, agents);
   qc.setQueryData(memberListOptions(WS).queryKey, []);
   qc.setQueryData(agentTaskSnapshotOptions(WS).queryKey, []);
   qc.setQueryData(chatSessionsOptions(WS).queryKey, []);
@@ -155,6 +169,38 @@ function renderPage({
 }
 
 describe("RuntimesPage", () => {
+  it("links each runtime's settings from the machine row menu", async () => {
+    renderPage({
+      runtimes: [
+        makeRuntime(),
+        makeRuntime({ id: "rt-codex", name: "Codex (dev-machine.local)", provider: "codex" }),
+      ],
+    });
+    // Only the machine row has a menu; the unconnected Qoder row keeps its Connect button.
+    const triggers = screen.getAllByRole("button", { name: "Row actions" });
+    expect(triggers).toHaveLength(1);
+    await userEvent.setup().click(triggers[0]!);
+    const menu = await screen.findByRole("menu");
+    expect(within(menu).getByText("Runtime settings")).toBeInTheDocument();
+    const settings = within(menu)
+      .getAllByRole("menuitem")
+      .filter((item) => item.hasAttribute("href"));
+    expect(settings.map((item) => [item.textContent, item.getAttribute("href")])).toEqual([
+      ["Claude", "/runtimes/local:daemon-1/runtime/rt-claude"],
+      ["Codex", "/runtimes/local:daemon-1/runtime/rt-codex"],
+    ]);
+  });
+
+  it("leaves right-click alone on rows without a menu", () => {
+    renderPage();
+    const qoderRow = screen
+      .getByRole("button", { name: "Connect" })
+      .closest<HTMLElement>('[role="row"]')!;
+    // fireEvent returns false when a handler called preventDefault().
+    expect(fireEvent.contextMenu(within(qoderRow).getByText("Qoder Cloud Agents"))).toBe(true);
+    expect(qoderRow).not.toHaveAttribute("data-menu-open");
+  });
+
   it("lists machines and cloud services in one table", () => {
     renderPage();
 
@@ -252,27 +298,6 @@ describe("RuntimesPage", () => {
     expect(within(menu).getByText("Qoder Cloud Agents")).toBeInTheDocument();
   });
 
-  it("adds the cloud node card when a provider is advertised", async () => {
-    renderPage({
-      runtimes: [],
-      service: {
-        provider: "docker",
-        operations: ["create", "start", "stop", "reboot", "delete"],
-        specs: [{ id: "standard", cpu: 2, memoryMb: 4096, maxConcurrent: 1 }],
-        persistentStorage: true,
-        diskQuota: false,
-      },
-    });
-
-    const intro = screen.getByRole("region", {
-      name: "Give your agents a computer to work on",
-    });
-    await waitFor(() =>
-      expect(within(intro).getAllByRole("button", { name: /^Go to slide/ })).toHaveLength(3),
-    );
-    expect(within(intro).getByText("Or use a cloud node")).toBeInTheDocument();
-  });
-
   it("keeps the list when only a cloud service is connected", () => {
     renderPage({
       runtimes: [],
@@ -362,45 +387,31 @@ describe("RuntimesPage", () => {
       unmount();
     }
   });
-  it("hides the Cloud Runtime entry when the provider advertises nothing", async () => {
-    const user = userEvent.setup();
-    renderPage();
-    await waitFor(() => expect(getCloudRuntimeService).toHaveBeenCalled());
 
-    await user.click(screen.getByRole("button", { name: "Add runtime" }));
-    const menu = await screen.findByRole("menu");
-    expect(within(menu).queryByText("Cloud Runtime")).not.toBeInTheDocument();
-  });
-
-  it("opens the Cloud Runtime dialog from the advertised provider capabilities", async () => {
-    const user = userEvent.setup();
+  it("leaves archived agents out of the agent counts", () => {
+    const qoderRuntime = makeRuntime({
+      id: "rt-qoder",
+      daemon_id: "qoder-managed-ws-test",
+      name: "Qoder Cloud Agents",
+      provider: "qoder_cloud",
+      runtime_mode: "cloud",
+      device_info: "",
+    });
+    const archived = { archived_at: new Date(NOW).toISOString(), archived_by: "user-1" };
     renderPage({
-      service: {
-        provider: "docker",
-        operations: ["create", "start", "stop", "reboot", "delete"],
-        specs: [
-          { id: "standard", cpu: 2, memoryMb: 4096, maxConcurrent: 1 },
-        ],
-        persistentStorage: true,
-        diskQuota: false,
-      },
+      runtimes: [makeRuntime(), qoderRuntime],
+      agents: [
+        makeAgent({ id: "a-active" }),
+        makeAgent({ id: "a-archived", ...archived }),
+        makeAgent({ id: "q-active", runtime_id: "rt-qoder" }),
+        makeAgent({ id: "q-archived", runtime_id: "rt-qoder", ...archived }),
+      ],
+      connection: qoder({ configured: true, enabled: true, status: "online" }),
     });
-    await waitFor(() => expect(getCloudRuntimeService).toHaveBeenCalled());
 
-    await user.click(screen.getByRole("button", { name: "Add runtime" }));
-    const menu = await screen.findByRole("menu");
-    await user.click(within(menu).getByText("Cloud Runtime"));
-
-    expect(await screen.findByText("standard")).toBeInTheDocument();
-    expect(screen.getByText("Persistent volume")).toBeInTheDocument();
-    expect(screen.queryByText(/disk size/i)).not.toBeInTheDocument();
-
-    // The dialog renders the Fleet node list and the create affordance.
-    expect(await screen.findByText("No cloud nodes")).toBeInTheDocument();
-    expect(listCloudRuntimeNodes).toHaveBeenCalledWith({
-      limit: 20,
-      offset: 0,
-    });
-    expect(screen.getByRole("button", { name: "Create node" })).toBeEnabled();
+    const machineRow = screen.getByRole("row", { name: /dev-machine\.local/ });
+    expect(within(machineRow).getAllByRole("gridcell")[2]).toHaveTextContent(/^1$/);
+    const qoderRow = screen.getByRole("row", { name: /Qoder Cloud Agents/ });
+    expect(within(qoderRow).getAllByRole("gridcell")[2]).toHaveTextContent(/^1$/);
   });
 });

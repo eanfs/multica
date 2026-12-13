@@ -9,7 +9,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
-	"github.com/multica-ai/multica/server/internal/cloudruntime"
+	"github.com/multica-ai/multica/server/internal/cloudclient"
 	"github.com/multica-ai/multica/server/internal/entitlement"
 	"github.com/multica-ai/multica/server/internal/util"
 )
@@ -47,7 +47,7 @@ func (h *Handler) CreateCloudWorkspaceAutopilotAddonCheckout(w http.ResponseWrit
 	if !ok {
 		return
 	}
-	body, ok := readCloudRuntimeJSONBody(w, r)
+	body, ok := readCloudJSONBody(w, r)
 	if !ok {
 		return
 	}
@@ -104,23 +104,21 @@ func (h *Handler) proxyCloudAutopilotAddonPurchase(
 	body []byte,
 	headers http.Header,
 ) {
-	// Billing traffic must dial the billing client, never the node-runtime one:
-	// a local Fleet is a node target and must not receive subscription calls.
-	if h.CloudBilling == nil || !h.CloudBilling.Enabled() {
-		writeFeatureDisabled(w, "cloud_billing_not_configured", "cloud billing is not configured")
+	if h.CloudClient == nil || !h.CloudClient.Enabled() {
+		writeFeatureDisabled(w, "cloud_runtime_not_configured", "Multica Cloud is not configured")
 		return
 	}
-	resp, err := h.CloudBilling.Do(r.Context(), cloudruntime.Request{
+	resp, err := h.CloudClient.Do(r.Context(), cloudclient.Request{
 		Method:    method,
 		Path:      path,
 		Body:      body,
 		UserID:    userID,
-		RequestID: cloudRuntimeRequestID(r),
+		RequestID: cloudRequestID(r),
 		Op:        "billing",
 		Headers:   headers,
 	})
 	if err != nil {
-		writeCloudRuntimeError(w, r, err)
+		writeCloudError(w, r, err)
 		return
 	}
 	if resp.StatusCode == http.StatusOK {
@@ -129,7 +127,7 @@ func (h *Handler) proxyCloudAutopilotAddonPurchase(
 			h.recordAutopilotAddonPaid(r, workspaceID)
 		}
 	}
-	writeCloudRuntimeResponse(w, resp)
+	writeCloudUserResponse(w, r, resp)
 }
 
 // recordAutopilotAddonPaid refreshes this instance's cached policy so the

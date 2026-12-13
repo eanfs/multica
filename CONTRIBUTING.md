@@ -27,6 +27,10 @@ other work — you agree to condition 2 of the [Multica License](LICENSE):
 - the producer can adjust the Multica License to be more strict or relaxed
   as deemed necessary.
 
+Contributions to `server/ee/` and `packages/ee/` are not covered by the
+Multica License. They are submitted under the contribution terms in the
+LICENSE file of that directory.
+
 See the [LICENSE](LICENSE) file for the full terms.
 
 ## Opening an Issue
@@ -64,6 +68,10 @@ Use the [PR template](.github/PULL_REQUEST_TEMPLATE.md) with these five sections
    and explain why.
 
 End the description with `Closes #<issue>` when the PR resolves an issue.
+The title and description become the squash commit on `main`; credit
+co-authors with `Co-authored-by:` lines at the end of the description. Report
+security vulnerabilities privately as described in [SECURITY.md](SECURITY.md),
+not in a pull request or issue.
 
 **UI or interaction PRs without screenshots or a recording are rejected by
 default.** Reviewers should request changes or close the PR until one is
@@ -230,10 +238,8 @@ Local development uses one shared PostgreSQL container and one database per chec
 - the main checkout usually uses `.env` and `POSTGRES_DB=multica`
 - each Git worktree uses its own `.env.worktree`
 - every checkout connects to the same PostgreSQL host: `localhost:5432`
-- isolation happens at the database level, not by starting a separate Docker Compose project for the application
+- isolation happens at the database level, not by starting a separate Docker Compose project
 - backend and frontend ports are still unique per worktree
-
-The optional Fleet component (local Docker cloud runtime) is the one exception: each worktree runs its own `multica-fleet-<namespace>` Compose project and creates only resources carrying that namespace label. It joins the shared PostgreSQL's `multica_default` network; it never creates a second database or PostgreSQL container.
 
 This keeps Docker simple while still isolating schema and data.
 
@@ -357,40 +363,12 @@ make gc                      # collect expired environments or ones whose checko
 ```
 
 Components are `api` (Go backend), `collab` (live doc co-editing), `web`
-(Next.js), `daemon` (agent daemon), `desktop` (Electron) and `fleet` (optional
-local Docker cloud runtime). Selecting any of
+(Next.js), `daemon` (agent daemon) and `desktop` (Electron). Selecting any of
 them implies `api`. `collab` gets its own port and a secret generated for the
 environment, and the API is wired to it only while it runs, so leaving it out
 (`make up C=api,web`) just turns docs back to saving through the API. `make up` is
 idempotent: re-running it against a live environment reuses the database, the
 profile and any component already healthy.
-
-`make up C=api,web,fleet` adds the Fleet control plane. It requires a running
-Docker daemon — Docker Desktop, Colima on macOS (`brew install colima &&
-colima start`), Multipass (`bash deploy/multipass/setup.sh`, then
-`docker context use multica-multipass`), or a Linux daemon — and builds
-`multica/fleet:dev` plus
-`multica/runtime-claude:dev` on first start, so the first run is noticeably
-slower than later ones. Fleet manages node containers through the Docker socket;
-keep its port on loopback. `make up C=fleet` writes the empty 0600
-`.dev/fleet-credentials.json` template (and the service secret); plain
-`make up` writes only the service secret, and `status`, `list`, `down` and
-`destroy` create neither file. `make down` stops only the Fleet control plane
-and keeps the volumes; node containers keep running until `make destroy`, which
-removes the namespace's containers and volumes before dropping the database.
-`make down` does not wait for busy nodes or set a claim barrier. If a Fleet
-container from the old shared `multica`
-Compose project is still present, remove it once with
-`docker ps -a --filter label=com.docker.compose.project=multica --filter label=com.docker.compose.service=fleet`
-and `docker rm -f <container>` before starting the per-worktree project.
-
-`make destroy` also refuses to drop the database when Docker is unreachable or
-this namespace's Docker cleanup failed: Fleet's node containers and volumes live
-outside Compose, so the manifest and slot are kept for a retry. The remaining
-Fleet gaps (task enqueue barrier, recovery of a prepared operation after an API
-crash, node concurrency, old-project containers) are listed in the design
-document's [known gaps](docs/superpowers/specs/2026-10-04-local-docker-cloud-runtime-design.md#146-未覆盖项与已知缺口).
-
 
 Three properties are worth knowing because the old flow lacked them:
 
@@ -412,7 +390,9 @@ Three properties are worth knowing because the old flow lacked them:
 - **Temporary environments have a best-effort fallback.** `make up
   ARGS=--ephemeral` records a 24-hour TTL. The next `make up` automatically
   collects expired and directory-less environments; `make gc` runs the same
-  collection explicitly.
+  collection explicitly. Use `make up ARGS="--ttl 48"` to renew a checkout
+  whose environment is still registered, even after expiry. The command keeps
+  that environment's data and gives it a new 48-hour TTL.
 
 Run any command inside an environment's variables without repeating them:
 
@@ -701,22 +681,6 @@ Notes:
 - Go tests create their own fixture data
 - E2E tests create their own workspace and issue fixtures
 - the check flow starts backend/frontend only if they are not already running
-- default checks do not require Docker, a running Fleet service, or a model account
-
-Docker/Fleet coverage is opt-in:
-
-```bash
-# Real Docker lifecycle; needs Docker, DATABASE_URL and the fake-Claude image
-docker build -f docker/runtime/Dockerfile -t multica/runtime-claude:dev .
-docker build -f docker/runtime/Dockerfile.test -t multica/runtime-claude:test .
-(cd server && MULTICA_FLEET_INTEGRATION=1 go test -tags=fleetintegration ./internal/fleet -run TestFleetNodeLifecycleRealDocker -count=1 -v)
-
-# Browser entry; needs make up C=api,web,fleet and a signed-in worktree
-MULTICA_RUN_FLEET_E2E=1 pnpm exec playwright test e2e/cloud-runtime-docker.spec.ts
-```
-
-Both suites skip themselves without their environment variable, so a missing
-Docker daemon never turns into a false pass.
 
 ## Local Codex Daemon
 
@@ -802,7 +766,7 @@ fixtures:
 
 ```bash
 make up C=api,web ARGS="--ephemeral"
-make env-exec ARGS="-- node scripts/dev-fixtures.mjs all"      # or: chat builder issue task sidebar, --json
+make env-exec ARGS="-- node scripts/dev-fixtures.mjs all"      # or: chat builder issue task sidebar guest, --json
 make destroy ARGS="--yes"
 ```
 
@@ -823,6 +787,22 @@ notifications are then backdated with `psql` to read from minutes to days old;
 without `psql` they keep their real times. `all` leaves `sidebar` out. Running
 it again adds new issues and notifications and reuses the agents, projects and
 views.
+
+`guest` is for checking a change as a guest. It signs `guest@localhost` in
+with the dev verification code, invites it as a guest of three projects and
+accepts: Client portal (visible to the workspace), Client contracts (private)
+and Client portal v1 (archived), each with an issue. The guest sees those and
+nothing else; the Internal planning project and its issue stay hidden from it.
+In Client portal, `dev@localhost` mentions the guest on one issue, replies to
+the guest's comment on its sub-issue and assigns it a third, which leaves three
+unread issues in the guest's Inbox. `--json` prints `guest_token` and
+`guest_user_id` with the project and issue URLs; set the token as
+`multica_token` to open the app as the guest. The token is kept in the
+environment's profile directory, so running it again signs in only when that
+token stopped working, keeps the membership and adds new issues and
+notifications. `--guest-email` signs in someone else as the guest, which is
+how `e2e/guest.spec.ts` gets a fresh guest on every run. `all` leaves `guest`
+out.
 
 `task` is for UI and CLI work that needs an agent mid-run: agent status,
 the issue's execution log, Working / Idle filters, task panels. It assigns a new

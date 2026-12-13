@@ -8,64 +8,24 @@ set -euo pipefail
 
 root_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 tmp_dir="$(mktemp -d)"
-
-# bind_paths is read-only: it only derives the Fleet paths, so the suite never
-# writes the checkout's .dev/ directory (a developer's real secret survives).
-cleanup() {
-  rm -rf "$tmp_dir"
-}
-trap cleanup EXIT
+trap 'rm -rf "$tmp_dir"' EXIT
 
 export MULTICA_DEV_HOME="$tmp_dir/dev"
 export MULTICA_DEV_WORKSPACES_PARENT="$tmp_dir/workspaces-parent"
 export MULTICA_DEV_DESKTOP_APP_DATA="$tmp_dir/app-data"
 export MULTICA_DEV_PROFILES_HOME="$tmp_dir/profiles"
 
-# The test owns Fleet's variable namespace: inheriting the caller's .env would
-# make every derived value below depend on the invoking checkout.
-unset MULTICA_LOCAL_FLEET_URL MULTICA_LOCAL_FLEET_SECRET_FILE MULTICA_LOCAL_FLEET_NAMESPACE \
-  MULTICA_FLEET_PORT MULTICA_FLEET_API_URL MULTICA_FLEET_RUNTIME_IMAGE \
-  MULTICA_FLEET_CREDENTIALS_FILE MULTICA_CLOUD_URL
-
 fake_bin="$tmp_dir/bin"
 mkdir -p "$fake_bin"
-
-# destroy talks to Fleet, and Fleet talks to Docker. A fake CLI keeps every test
-# in this file away from a real daemon (and from the real "stop fleet"/"rm fleet"
-# those verbs would issue to a developer's running environment).
-export DOCKER_LOG="$tmp_dir/docker.log"
-export PSQL_LOG="$tmp_dir/psql.log"
-: > "$DOCKER_LOG"
-: > "$PSQL_LOG"
-
-cat > "$fake_bin/docker" <<'EOF'
-#!/usr/bin/env bash
-printf 'docker %s\n' "$*" >> "$DOCKER_LOG"
-# Simulates a stopped Docker daemon without a second fake CLI.
-if [ "${FAKE_DOCKER_UNAVAILABLE:-0}" = 1 ] && [ "${1:-}" = info ]; then
-  exit 1
-fi
-if [ "${FAKE_DOCKER_FAIL_RM:-0}" = 1 ]; then
-  case "$*" in
-    *"rm -sf fleet"*) exit 1 ;;
-  esac
-fi
-case "$*" in
-  *"context show"*) printf '%s\n' "${FAKE_DOCKER_CONTEXT:-desktop-linux}" ;;
-  *"ps -q fleet"*|*"ps -aq fleet"*) [ "${FAKE_DOCKER_NO_CONTAINER:-0}" = 1 ] || printf 'container-id\n' ;;
-esac
-exit 0
-EOF
-
 cat > "$fake_bin/psql" <<'EOF'
 #!/usr/bin/env bash
-printf 'psql %s\n' "$*" >> "$PSQL_LOG"
+[ -z "${PSQL_LOG:-}" ] || printf '%s\n' "$*" >> "$PSQL_LOG"
 case " $* " in
   *" DROP DATABASE "*) [ "${FAIL_DROP:-0}" != 1 ] ;;
   *) printf '1\n' ;;
 esac
 EOF
-chmod +x "$fake_bin/docker" "$fake_bin/psql"
+chmod +x "$fake_bin/psql"
 export PATH="$fake_bin:$PATH"
 
 fail() {
@@ -73,13 +33,9 @@ fail() {
   exit 1
 }
 
-file_mode() {
-  stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1"
-}
-
 require_contains() {
   local file=$1 expected=$2
-  if ! grep -Fq -- "$expected" "$file"; then
+  if ! grep -Fq "$expected" "$file"; then
     echo "Expected output to contain: $expected" >&2
     echo "Observed:" >&2
     sed 's/^/  /' "$file" >&2
@@ -92,7 +48,7 @@ dev_env() {
 }
 
 write_manifest() {
-  local name=$1 dir=$2 offset=$3 namespace=${4:-}
+  local name=$1 dir=$2 offset=$3
   local profile="dev-dev-env-test-$offset"
   mkdir -p "$MULTICA_DEV_HOME/envs/$name/logs"
   cat > "$MULTICA_DEV_HOME/envs/$name/manifest.env" <<EOF
@@ -112,10 +68,6 @@ WORKSPACES_ROOT=$(printf '%q' "$MULTICA_DEV_WORKSPACES_PARENT/multica_workspaces
 DESKTOP_RENDERER_PORT=$((5174 + offset))
 DESKTOP_APP_SUFFIX=$name
 EOF
-  # Fleet-era manifests record the namespace; older ones omit it on purpose so
-  # the tests can prove destroy derives it from DIR instead of the caller.
-  [ -z "$namespace" ] || printf 'MULTICA_LOCAL_FLEET_NAMESPACE=%s\n' "$namespace" \
-    >> "$MULTICA_DEV_HOME/envs/$name/manifest.env"
 }
 
 out="$tmp_dir/out"
@@ -349,6 +301,7 @@ assert_start_api() {
     stop_component() { printf 'stop %s\n' "$1" >> "$events"; }
     launch_detached() {
       printf 'launch %s\n' "$1" >> "$events"
+      printf '%s\n' "$*" > "$STATE_DIR/launch-args"
       printf '101\n' > "$(pid_file api)"
       TEST_COMMIT=bbb2222
     }
@@ -360,6 +313,10 @@ assert_start_api() {
     require_contains "$out" "$expected_output"
     [ "$(cat "$events")" = "$expected_events" ] \
       || fail "$case_name events = $(cat "$events"), want $expected_events"
+    # A non-dumpable api hides its socket from lsof and ss on Linux, so the
+    # ownership check could never pass.
+    [ ! -f "$STATE_DIR/launch-args" ] \
+      || require_contains "$STATE_DIR/launch-args" "MULTICA_ALLOW_PROCESS_DUMP=1"
     [ "$(cat "$(api_build_file)" 2>/dev/null)" = "$expected_build" ] \
       || fail "$case_name recorded api build = '$(cat "$(api_build_file)" 2>/dev/null)', want '$expected_build'"
   )
@@ -409,7 +366,7 @@ assert_start_api_collab() {
     launch_detached() {
       local arg wiring=""
       for arg in "$@"; do
-        case "$arg" in COLLAB_INTERNAL_URL=*) wiring="$arg" ;; esac
+        case "$arg" in COLLAB_INTERNAL_URL=*|COLLAB_CALLBACK_ADDR=*) wiring="${wiring:+$wiring }$arg" ;; esac
       done
       printf 'launch %s %s\n' "$1" "$wiring" >> "$events"
       printf '101\n' > "$(pid_file api)"
@@ -594,196 +551,10 @@ rewritten="$(bash -c 'source "$1"; database_url_with_name "$2" "$3"' _ \
   || fail "database URL rewrite changed more than the database name: $rewritten"
 
 # ---------------------------------------------------------------------------
-# Reallocating ports moves the Fleet endpoints too: Fleet is published on
-# backend+20 and calls back to this checkout's backend. The API also needs the
-# local URL, the secret file and the namespace at boot, so an env file that
-# predates Fleet gets all of them appended and the secret itself is generated
-# with owner-only access; every other value stays byte-identical.
-# ---------------------------------------------------------------------------
-fleet_env="$tmp_dir/fleet-ports.env"
-cat > "$fleet_env" <<'EOF'
-PORT=18081
-FRONTEND_PORT=13001
-FRONTEND_ORIGIN=http://localhost:13001
-POSTGRES_DB=multica_old_1
-DATABASE_URL=postgres://multica:multica@localhost:5432/multica_old_1?sslmode=disable
-MULTICA_SERVER_URL=ws://localhost:18081/ws
-MULTICA_PUBLIC_URL=http://localhost:18081
-MULTICA_APP_URL=http://localhost:13001
-NEXT_PUBLIC_API_URL=http://localhost:18081
-NEXT_PUBLIC_WS_URL=ws://localhost:18081/ws
-MULTICA_FLEET_PORT=18900
-MULTICA_LOCAL_FLEET_URL=http://127.0.0.1:18900
-MULTICA_FLEET_API_URL=http://host.docker.internal:18081
-UNRELATED=fleet-must-not-touch
-EOF
-fleet_secret="$tmp_dir/.dev/fleet-secret"
-DATABASE_URL='postgres://multica:multica@localhost:5432/multica_old_1?sslmode=disable' \
-  bash -c 'source "$1"; rewrite_env_ports "$2" 7 18087 13007 multica_new_7' _ \
-  "$root_dir/scripts/dev-env.sh" "$fleet_env" \
-  || fail "rewrite_env_ports failed on an env file with Fleet variables"
-for expected in \
-  'MULTICA_FLEET_PORT=18107' \
-  'MULTICA_LOCAL_FLEET_URL=http://127.0.0.1:18107' \
-  "MULTICA_LOCAL_FLEET_SECRET_FILE=$fleet_secret" \
-  'MULTICA_FLEET_API_URL=http://host.docker.internal:18087' \
-  'UNRELATED=fleet-must-not-touch'; do
-  grep -Fqx "$expected" "$fleet_env" || fail "rewrite_env_ports did not set: $expected"
-done
-grep -Eq '^MULTICA_LOCAL_FLEET_NAMESPACE=[a-z0-9_]+$' "$fleet_env" \
-  || fail "rewrite_env_ports did not set MULTICA_LOCAL_FLEET_NAMESPACE"
-for key in MULTICA_FLEET_PORT MULTICA_LOCAL_FLEET_URL MULTICA_LOCAL_FLEET_SECRET_FILE MULTICA_LOCAL_FLEET_NAMESPACE; do
-  [ "$(grep -c "^$key=" "$fleet_env")" = 1 ] || fail "rewrite_env_ports duplicated $key"
-done
-[ -f "$fleet_secret" ] || fail "rewrite_env_ports did not create the Fleet service secret"
-[ "$(file_mode "$fleet_secret")" = 600 ] || fail "the Fleet service secret is not 0600"
-
-fleet_plain_env="$tmp_dir/fleet-plain-ports.env"
-cat > "$fleet_plain_env" <<'EOF'
-PORT=18081
-FRONTEND_PORT=13001
-FRONTEND_ORIGIN=http://localhost:13001
-POSTGRES_DB=multica_old_2
-DATABASE_URL=postgres://multica:multica@localhost:5432/multica_old_2?sslmode=disable
-MULTICA_SERVER_URL=ws://localhost:18081/ws
-MULTICA_PUBLIC_URL=http://localhost:18081
-MULTICA_APP_URL=http://localhost:13001
-NEXT_PUBLIC_API_URL=http://localhost:18081
-NEXT_PUBLIC_WS_URL=ws://localhost:18081/ws
-KEEP_ME=unchanged
-EOF
-DATABASE_URL='postgres://multica:multica@localhost:5432/multica_old_2?sslmode=disable' \
-  bash -c 'source "$1"; rewrite_env_ports "$2" 8 18088 13008 multica_new_8' _ \
-  "$root_dir/scripts/dev-env.sh" "$fleet_plain_env" \
-  || fail "rewrite_env_ports failed on an env file without Fleet variables"
-for expected in \
-  'MULTICA_FLEET_PORT=18108' \
-  'MULTICA_LOCAL_FLEET_URL=http://127.0.0.1:18108' \
-  "MULTICA_LOCAL_FLEET_SECRET_FILE=$fleet_secret" \
-  'MULTICA_FLEET_API_URL=http://host.docker.internal:18088' \
-  'KEEP_ME=unchanged' \
-  'PORT=18088'; do
-  grep -Fqx "$expected" "$fleet_plain_env" || fail "rewrite_env_ports did not produce: $expected"
-done
-grep -Eq '^MULTICA_LOCAL_FLEET_NAMESPACE=[a-z0-9_]+$' "$fleet_plain_env" \
-  || fail "rewrite_env_ports did not add MULTICA_LOCAL_FLEET_NAMESPACE"
-
-# A Cloud URL and a local Fleet URL abort the server at boot. Cloud wins: the
-# local endpoint is never appended, and a value left by an earlier local run is
-# cleared instead of bricking the next start.
-fleet_cloud_env="$tmp_dir/cloud/fleet-cloud.env"
-mkdir -p "$tmp_dir/cloud"
-cat > "$fleet_cloud_env" <<'EOF'
-PORT=18081
-FRONTEND_PORT=13001
-POSTGRES_DB=multica_old_3
-DATABASE_URL=postgres://multica:multica@localhost:5432/multica_old_3?sslmode=disable
-MULTICA_CLOUD_URL=https://cloud.example.com
-MULTICA_FLEET_PORT=18901
-MULTICA_LOCAL_FLEET_URL=http://127.0.0.1:18901
-MULTICA_LOCAL_FLEET_SECRET_FILE=.dev/fleet-secret
-EOF
-MULTICA_CLOUD_URL='https://cloud.example.com' \
-  DATABASE_URL='postgres://multica:multica@localhost:5432/multica_old_3?sslmode=disable' \
-  bash -c 'source "$1"; rewrite_env_ports "$2" 9 18089 13009 multica_new_9' _ \
-  "$root_dir/scripts/dev-env.sh" "$fleet_cloud_env" \
-  || fail "rewrite_env_ports failed on a Cloud-configured env file"
-if grep -Eq '^MULTICA_LOCAL_FLEET_URL=.+' "$fleet_cloud_env"; then
-  fail "rewrite_env_ports kept a local Fleet URL next to MULTICA_CLOUD_URL"
-fi
-if grep -Eq '^MULTICA_LOCAL_FLEET_SECRET_FILE=.+' "$fleet_cloud_env"; then
-  fail "rewrite_env_ports kept a local Fleet secret next to MULTICA_CLOUD_URL"
-fi
-[ ! -f "$tmp_dir/cloud/.dev/fleet-secret" ] \
-  || fail "rewrite_env_ports generated a Fleet secret for a Cloud-configured env"
-for expected in \
-  'MULTICA_FLEET_PORT=18109' \
-  'MULTICA_FLEET_API_URL=http://host.docker.internal:18089'; do
-  grep -Fqx "$expected" "$fleet_cloud_env" || fail "rewrite_env_ports did not produce: $expected"
-done
-
-# up clears a stale local endpoint on disk as well, because make re-reads the
-# env file for the child and the file outranks the exported shell value.
-stale_env="$tmp_dir/cloud/stale.env"
-printf 'MULTICA_CLOUD_URL=https://cloud.example.com\nMULTICA_LOCAL_FLEET_URL=http://127.0.0.1:18901\nMULTICA_LOCAL_FLEET_SECRET_FILE=.dev/fleet-secret\n' > "$stale_env"
-bash -c 'source "$1"; clear_local_fleet_env_file "$2"' _ \
-  "$root_dir/scripts/dev-env.sh" "$stale_env" > "$out"
-require_contains "$out" "Cleared local Fleet wiring"
-grep -Fqx 'MULTICA_LOCAL_FLEET_URL=' "$stale_env" \
-  || fail "clear_local_fleet_env_file kept the local Fleet URL"
-grep -Fqx 'MULTICA_LOCAL_FLEET_SECRET_FILE=' "$stale_env" \
-  || fail "clear_local_fleet_env_file kept the local Fleet secret path"
-
-# ---------------------------------------------------------------------------
-# bind_paths is what makes an existing .env (or a manifest written before the
-# wiring) address the Fleet the API and Compose actually use: URL, secret file
-# and namespace derive from the allocated port and this environment's DIR, never
-# from the invoking shell. It is read-only; "up" calls ensure_local_fleet_secret
-# before starting the API, and the manifest records the same identity.
-# ---------------------------------------------------------------------------
-(
-  # shellcheck disable=SC1090
-  source "$root_dir/scripts/dev-env.sh"
-  NAME=derive-910
-  DIR="$tmp_dir/derive-910-checkout"
-  mkdir -p "$DIR"
-  PROFILE=dev-derive-910
-  OFFSET=910
-  BACKEND_PORT=18990
-  FRONTEND_PORT=13910
-  DESKTOP_RENDERER_PORT=6084
-  DESKTOP_APP_SUFFIX=derive-910
-  CREATED_AT=2026-01-01T00:00:00Z
-  OWNER=human
-  TTL_HOURS=0
-  ENV_FILE=.env.example
-  DB_NAME=multica_derive_910
-  DATABASE_URL=postgres://multica:multica@localhost:5432/multica_derive_910?sslmode=disable
-  WORKSPACES_ROOT="$MULTICA_DEV_WORKSPACES_PARENT/multica_workspaces_$PROFILE"
-  EXPIRES_AT=""
-  bind_paths
-  [ "$MULTICA_FLEET_PORT" = 19010 ] || fail "bind_paths did not derive the Fleet port"
-  [ "$MULTICA_LOCAL_FLEET_URL" = "http://127.0.0.1:19010" ] \
-    || fail "bind_paths did not derive the Fleet URL: $MULTICA_LOCAL_FLEET_URL"
-  [ "$MULTICA_LOCAL_FLEET_SECRET_FILE" = "$DIR/.dev/fleet-secret" ] \
-    || fail "bind_paths did not derive the Fleet secret path: $MULTICA_LOCAL_FLEET_SECRET_FILE"
-  [ ! -e "$MULTICA_LOCAL_FLEET_SECRET_FILE" ] \
-    || fail "bind_paths must not create the Fleet secret (read-only verb)"
-  [ "$MULTICA_LOCAL_FLEET_NAMESPACE" = derive_910_checkout ] \
-    || fail "bind_paths derived namespace = $MULTICA_LOCAL_FLEET_NAMESPACE"
-  [ "$MULTICA_FLEET_API_URL" = "http://host.docker.internal:18990" ] \
-    || fail "bind_paths derived the Fleet API URL = $MULTICA_FLEET_API_URL"
-  # Colima exposes the host as host.lima.internal; bind_paths must derive that
-  # address instead of Docker Desktop's host.docker.internal.
-  (
-    export FAKE_DOCKER_CONTEXT=colima
-    export PATH="$fake_bin:/usr/bin:/bin"
-    unset MULTICA_FLEET_API_URL
-    bind_paths
-    [ "$MULTICA_FLEET_API_URL" = "http://host.lima.internal:18990" ] \
-      || fail "bind_paths derived the Colima Fleet API URL = $MULTICA_FLEET_API_URL"
-  ) || fail "bind_paths did not derive the Colima host address"
-  ensure_local_fleet_secret
-  [ -f "$MULTICA_LOCAL_FLEET_SECRET_FILE" ] || fail "up did not create the Fleet secret"
-  [ "$(file_mode "$MULTICA_LOCAL_FLEET_SECRET_FILE")" = 600 ] \
-    || fail "up created the Fleet secret with the wrong mode"
-  save_manifest
-) || fail "bind_paths did not wire Fleet for a fresh checkout"
-
-manifest_910="$MULTICA_DEV_HOME/envs/derive-910/manifest.env"
-grep -Fqx 'MULTICA_LOCAL_FLEET_NAMESPACE=derive_910_checkout' "$manifest_910" \
-  || fail "save_manifest did not record the derived Fleet namespace"
-grep -Fqx 'MULTICA_LOCAL_FLEET_URL=http://127.0.0.1:19010' "$manifest_910" \
-  || fail "save_manifest did not record the derived Fleet URL"
-grep -Fqx "MULTICA_LOCAL_FLEET_SECRET_FILE=$tmp_dir/derive-910-checkout/.dev/fleet-secret" "$manifest_910" \
-  || fail "save_manifest did not record the Fleet secret path"
-rm -rf "$MULTICA_DEV_HOME/envs/derive-910"
-
-# ---------------------------------------------------------------------------
 # A registered environment is visible to both renderings, and the JSON one
 # parses — agents read it, so a stray log line in it is a broken contract.
 # ---------------------------------------------------------------------------
-write_manifest "probe-901" "$tmp_dir/checkout" 901 "probe_ns"
+write_manifest "probe-901" "$tmp_dir/checkout" 901
 mkdir -p "$tmp_dir/checkout"
 
 dev_env list > "$out" 2>&1 || fail "list must succeed with one environment"
@@ -806,31 +577,7 @@ node -e '
       throw new Error(key + " state = " + payload.components[key].state);
     }
   }
-  // Fleet is optional but always rendered; its state depends on Docker and is
-  // never a reason for the status command to fail.
-  if (!payload.components.fleet) throw new Error("missing component fleet");
 ' "$out" || fail "status --json is not machine-readable"
-[ ! -e "$tmp_dir/checkout/.dev/fleet-secret" ] \
-  || fail "status created the Fleet secret (read-only verb)"
-
-# ---------------------------------------------------------------------------
-# Fleet wires into the component table without forcing Docker to be reachable:
-# a status read must render the state fleet_status reports, never abort.
-# ---------------------------------------------------------------------------
-fleet_state="$(bash -c '
-  # shellcheck disable=SC1090
-  source "$1"
-  fleet_status() { printf "running|http://127.0.0.1:9|stub"; }
-  component_state fleet
-' _ "$root_dir/scripts/dev-env.sh")"
-[ "$fleet_state" = "running|http://127.0.0.1:9|stub" ] \
-  || fail "component_state fleet = $fleet_state"
-
-bash -c '
-  # shellcheck disable=SC1090
-  source "$1"
-  case " $ALL_COMPONENTS " in *" fleet "*) ;; *) exit 1 ;; esac
-' _ "$root_dir/scripts/dev-env.sh" || fail "ALL_COMPONENTS does not include fleet"
 
 # ---------------------------------------------------------------------------
 # Stopping an environment that is not running is a no-op that SUCCEEDS.
@@ -848,8 +595,6 @@ if [ "$status" -ne 0 ]; then
   fail "down on a stopped environment exited $status, want 0"
 fi
 require_contains "$out" "stopped"
-[ ! -e "$tmp_dir/checkout/.dev/fleet-secret" ] \
-  || fail "down created the Fleet secret (read-only verb)"
 
 # `make down C=daemon` must reach the script as a component filter. Dropping C
 # here stops api and web too, which is what `make up C=...` users do not expect.
@@ -863,12 +608,16 @@ require_contains "$out" "make down C=daemon"
 # Commands launched through env-exec must not inherit the daemon-task identity
 # hints that make human/profile CLI commands reject --profile.
 write_manifest "clean-env-903" "$root_dir" 903
+# MULTICA_TASK_ENV_FILE counts as identity: the CLI reloads the task's
+# production token from it, replacing the local one.
 MULTICA_TASK_CONFIG_ROOT=/task/config \
 MULTICA_TASK_WORKSPACES_ROOT=/task/workspaces \
 MULTICA_WORKSPACES_ROOT=/owner/workspaces \
+MULTICA_TASK_ENV_FILE=/task/task-env.json \
   dev_env exec clean-env-903 -- sh -c '
     test -z "${MULTICA_TASK_CONFIG_ROOT:-}" &&
     test -z "${MULTICA_TASK_WORKSPACES_ROOT:-}" &&
+    test -z "${MULTICA_TASK_ENV_FILE:-}" &&
     test "$MULTICA_WORKSPACES_ROOT" = "$1" &&
     test "$MULTICA_DEV_ENV" = clean-env-903
   ' _ "$MULTICA_DEV_WORKSPACES_PARENT/multica_workspaces_dev-dev-env-test-903" \
@@ -896,6 +645,23 @@ MULTICA_DEV_DESKTOP_CDP_URL=http://127.0.0.1:1 dev_env exec clean-env-903 -- sh 
 if bash -c 'source "$1"; api_started_after '\''{"status":"ok"}'\'' 1' _ "$root_dir/scripts/dev-env.sh"; then
   fail "legacy /health without started_at was accepted as current"
 fi
+
+# lsof before 4.94 skips processes whose name contains a space, such as Next's
+# "next-server (v…)", so an empty lsof answer falls back to ss on Linux.
+assert_port_listener_pid() {
+  local case_name=$1 lsof_out=$2 ss_out=$3 expected=$4
+  local bin="$tmp_dir/listener-$case_name"
+  mkdir -p "$bin"
+  printf '#!/usr/bin/env bash\nprintf %%s %q\n' "$lsof_out" > "$bin/lsof"
+  printf '#!/usr/bin/env bash\nprintf %%s %q\n' "$ss_out" > "$bin/ss"
+  chmod +x "$bin/lsof" "$bin/ss"
+  local got
+  got="$(PATH="$bin:$PATH" bash -c 'source "$1"; port_listener_pid 13000' _ "$root_dir/scripts/dev-env.sh")"
+  [ "$got" = "$expected" ] || fail "port_listener_pid $case_name = '$got', want '$expected'"
+}
+assert_port_listener_pid lsof $'200\n' 'LISTEN 0 511 *:13000 *:* users:(("node",pid=999,fd=22))' 200
+assert_port_listener_pid ss-fallback '' 'LISTEN 0 511 *:13000 *:* users:(("next-server (v1",pid=420,fd=22))' 420
+assert_port_listener_pid free '' '' ''
 
 # Listener ownership follows the process tree, not only the launcher's process
 # group. Turbo/pnpm can create a nested process group for Next while keeping the
@@ -948,12 +714,12 @@ assert_start_api old-commit aaa1111 "100 fp-now" "is ours but not commit bbb2222
 # restarts an api whose wiring no longer matches.
 assert_start_api_collab selected-new "api collab web" 0 - \
   "is not connected to collab on :14000; restarting it" \
-  $'stop api\nlaunch api COLLAB_INTERNAL_URL=http://localhost:14000' "http://localhost:14000"
+  $'stop api\nlaunch api COLLAB_INTERNAL_URL=http://localhost:14000 COLLAB_CALLBACK_ADDR=127.0.0.1:15000' "http://localhost:14000"
 assert_start_api_collab selected-wired "api collab web" 0 "http://localhost:14000" \
   "api already running on :18080" "" "http://localhost:14000"
 assert_start_api_collab running-unselected "api web" 1 "" \
   "is not connected to collab on :14000; restarting it" \
-  $'stop api\nlaunch api COLLAB_INTERNAL_URL=http://localhost:14000' "http://localhost:14000"
+  $'stop api\nlaunch api COLLAB_INTERNAL_URL=http://localhost:14000 COLLAB_CALLBACK_ADDR=127.0.0.1:15000' "http://localhost:14000"
 assert_start_api_collab gone "api web" 0 "http://localhost:14000" \
   "points at a collab service that is not running; restarting it" \
   $'stop api\nlaunch api COLLAB_INTERNAL_URL=' ""
@@ -967,9 +733,9 @@ stopped_in="$(bash -c 'source "$1"; stop_order api collab web daemon' _ "$root_d
 assert_collab_secret
 assert_start_collab running 200 1 0 "collab already running on :14000 (pid 200)" ""
 assert_start_collab hung 200 0 0 "is ours but not answering /health; restarting it" \
-  $'stop collab\nlaunch collab COLLAB_PORT=14000 MULTICA_API_URL=http://localhost:18080'
+  $'stop collab\nlaunch collab COLLAB_PORT=14000 MULTICA_API_URL=http://127.0.0.1:15000'
 assert_start_collab fresh "" 1 0 "collab serving ws://localhost:14000 (pid 200)" \
-  $'launch collab COLLAB_PORT=14000 MULTICA_API_URL=http://localhost:18080'
+  $'launch collab COLLAB_PORT=14000 MULTICA_API_URL=http://127.0.0.1:15000'
 assert_start_collab foreign 999 1 1 "Port 14000 is busy: pid 999" ""
 assert_component_state collab-running collab 200 - 1 running "pid 200"
 assert_component_state collab-busy collab 200 - 0 busy "not answering /health"
@@ -1158,7 +924,7 @@ status=0
 (
   # shellcheck disable=SC1090
   source "$root_dir/scripts/dev-env.sh"
-  BACKEND_PORT=18080 MULTICA_BIN="$fake_checkout/server/bin/multica" DIR="$fake_checkout"
+  OFFSET=0 BACKEND_PORT=18080 MULTICA_BIN="$fake_checkout/server/bin/multica" DIR="$fake_checkout"
   stop_desktop_daemon
 ) > "$out" 2>&1 || status=$?
 [ "$status" -ne 0 ] || fail "stop_desktop_daemon trusted a stop that left the daemon running"
@@ -1179,6 +945,236 @@ dev_env destroy desktop-profile-906 --yes > "$out" 2>&1 \
   || { sed 's/^/  /' "$out" >&2; fail "retrying destroy after the daemon could be stopped failed"; }
 ! kill -0 "$desktop_daemon" 2>/dev/null || fail "Desktop's daemon is still running after destroy"
 [ ! -d "$desktop_profile_dir" ] || fail "destroy left Desktop's CLI profile behind"
+
+# ---------------------------------------------------------------------------
+# A slot is one backend port and one database name derived from its offset.
+# `make` exports PORT=8080, POSTGRES_DB=multica and their DATABASE_URL before
+# this script runs, so an env file that lacks those keys used to register the
+# shared backend and database, and destroy then dropped `multica`.
+# ---------------------------------------------------------------------------
+assert_slot_identity() (
+  local expected=$1
+  shift
+  # shellcheck disable=SC1090
+  source "$root_dir/scripts/dev-env.sh"
+  local problem
+  problem="$(slot_identity_problem "$@")"
+  case "$expected" in
+    ok) [ -z "$problem" ] || fail "slot_identity_problem $* = '$problem', want none" ;;
+    *) case "$problem" in *"$expected"*) ;; *) fail "slot_identity_problem $* = '$problem', want '$expected'" ;; esac ;;
+  esac
+)
+slot_url() { printf 'postgres://multica:multica@localhost:5432/%s?sslmode=disable' "$1"; }
+assert_slot_identity ok 283 18363 multica_multica_283 "$(slot_url multica_multica_283)"
+assert_slot_identity ok 790 18870 multica_mul_8357_team_790 "$(slot_url multica_mul_8357_team_790)"
+assert_slot_identity ok 0 18080 multica_env_0 "$(slot_url multica_env_0)"
+assert_slot_identity "outside the slot range" -10000 8080 multica "$(slot_url multica)"
+assert_slot_identity "outside the slot range" 1920 20000 multica_x_1920 "$(slot_url multica_x_1920)"
+assert_slot_identity "not slot 283's port 18363" 283 8080 multica_multica_283 "$(slot_url multica_multica_283)"
+assert_slot_identity "database multica is not slot 283's" 283 18363 multica "$(slot_url multica)"
+assert_slot_identity "is not slot 5's" 5 18085 multica_foo_15 "$(slot_url multica_foo_15)"
+assert_slot_identity "DATABASE_URL points at database multica" 283 18363 multica_multica_283 "$(slot_url multica)"
+
+oneline_bin="$tmp_dir/oneline-bin"
+mkdir -p "$oneline_bin"
+cat > "$oneline_bin/go" <<'EOF'
+#!/usr/bin/env bash
+[ -z "${GO_ENV_LOG:-}" ] || env > "$GO_ENV_LOG"
+exit 1
+EOF
+chmod +x "$oneline_bin/go"
+
+# Runs `up` in a fresh checkout whose .env holds one flag (plus ONELINE_ENV),
+# with the values `make` exports. The stub `go` fails the migration, which comes
+# right after the environment is registered, so nothing is started; with
+# GO_ENV_LOG set it records the environment the api would have inherited.
+# ONELINE_WORKTREE=1 makes it a worktree with no env file, so `up` generates
+# .env.worktree the way a fresh worktree does.
+oneline_up() (
+  local checkout=$1
+  shift
+  rm -rf "$checkout"
+  mkdir -p "$checkout/scripts" "$checkout/server"
+  cp "$root_dir/scripts/dev-env.sh" "$root_dir/scripts/local-env.sh" "$checkout/scripts/"
+  if [ "${ONELINE_WORKTREE:-0}" = 1 ]; then
+    cp "$root_dir/scripts/init-worktree-env.sh" "$checkout/scripts/"
+    printf 'gitdir: %s/.git-dir\n' "$checkout" > "$checkout/.git"
+    cd "$checkout"
+  else
+    printf 'FF_ISSUE_DESCRIPTION_LIVE=true\n%s' "${ONELINE_ENV:-}" > "$checkout/.env"
+  fi
+  export MULTICA_DEV_HOME="$tmp_dir/dev-$(basename "$checkout")" MULTICA_DEV_TMPDIR="$tmp_dir/dev-tmp"
+  export PATH="$oneline_bin:$PATH"
+  export PORT=8080 FRONTEND_PORT=3000 FRONTEND_ORIGIN=http://localhost:3000 POSTGRES_DB=multica
+  export MULTICA_PUBLIC_URL=http://localhost:8080 LOCAL_UPLOAD_BASE_URL=http://localhost:8080 GOOGLE_REDIRECT_URI=http://localhost:3000/auth/callback
+  export DATABASE_URL="$(slot_url multica)"
+  for assignment in "$@"; do export "${assignment?}"; done
+  bash "$checkout/scripts/dev-env.sh" up --components api --ephemeral
+)
+
+oneline_checkout="$tmp_dir/oneline-checkout"
+oneline_env_log="$tmp_dir/oneline-go.env"
+status=0
+oneline_up "$oneline_checkout" GO_ENV_LOG="$oneline_env_log" > "$out" 2>&1 || status=$?
+[ "$status" -ne 0 ] && grep -Fq "Migrations failed" "$out" \
+  || { sed 's/^/  /' "$out" >&2; fail "up with a one-line .env did not register and reach the migration"; }
+(
+  # shellcheck disable=SC1090
+  . "$tmp_dir"/dev-oneline-checkout/envs/*/manifest.env
+  [ "$BACKEND_PORT" = $((18080 + OFFSET)) ] || fail "one-line .env registered backend $BACKEND_PORT for slot $OFFSET"
+  [ "$DB_NAME" = "multica_oneline_checkout_$OFFSET" ] || fail "one-line .env registered database $DB_NAME"
+  [ "$DATABASE_URL" = "$(slot_url "$DB_NAME")" ] || fail "one-line .env registered DATABASE_URL $DATABASE_URL"
+  for line in FF_ISSUE_DESCRIPTION_LIVE=true "PORT=$BACKEND_PORT" "FRONTEND_PORT=$FRONTEND_PORT" "POSTGRES_DB=$DB_NAME" \
+    "DATABASE_URL=$DATABASE_URL" "MULTICA_PUBLIC_URL=http://localhost:$BACKEND_PORT" \
+    "LOCAL_UPLOAD_BASE_URL=http://localhost:$BACKEND_PORT" \
+    "GOOGLE_REDIRECT_URI=http://localhost:$FRONTEND_PORT/auth/callback"; do
+    grep -Fqx "$line" "$oneline_checkout/.env" || fail "the rewritten .env lacks the line $line"
+  done
+  # `make` exported the :8080 and :3000 values before the slot existed; the run
+  # that allocates the slot must already hand the api the slot's URLs.
+  for line in "PORT=$BACKEND_PORT" "LOCAL_UPLOAD_BASE_URL=http://localhost:$BACKEND_PORT" \
+    "GOOGLE_REDIRECT_URI=http://localhost:$FRONTEND_PORT/auth/callback"; do
+    grep -Fqx "$line" "$oneline_env_log" || fail "the first up launched with $(grep "^${line%%=*}=" "$oneline_env_log"), want $line"
+  done
+  psql_log="$tmp_dir/psql-oneline.log"
+  MULTICA_DEV_HOME="$tmp_dir/dev-oneline-checkout" PSQL_LOG="$psql_log" \
+    bash "$oneline_checkout/scripts/dev-env.sh" destroy "$NAME" --yes > "$out" 2>&1 \
+    || { sed 's/^/  /' "$out" >&2; fail "destroying the one-line .env environment failed"; }
+  grep -Fq "DROP DATABASE IF EXISTS \"$DB_NAME\"" "$psql_log" || fail "destroy did not drop the slot database"
+)
+
+# An explicit TTL renewal must reuse this checkout even after its previous
+# expiry. The automatic collection of another checkout still takes place.
+renewal_checkout="$tmp_dir/renewal-checkout"
+status=0
+oneline_up "$renewal_checkout" > "$out" 2>&1 || status=$?
+[ "$status" -ne 0 ] || fail "renewal fixture unexpectedly started a backend"
+require_contains "$out" "Migrations failed"
+(
+  export MULTICA_DEV_HOME="$tmp_dir/dev-renewal-checkout"
+  export PATH="$oneline_bin:$PATH"
+  manifests=("$MULTICA_DEV_HOME"/envs/*/manifest.env)
+  manifest="${manifests[0]}"
+  # shellcheck disable=SC1090
+  . "$manifest"
+  expired=2000-01-01T00:00:00Z
+  printf 'EXPIRES_AT=%s\n' "$expired" >> "$manifest"
+  neighbor="expired-neighbor-$((OFFSET + 1))"
+  neighbor_checkout="$tmp_dir/expired-neighbor"
+  mkdir -p "$neighbor_checkout"
+  write_manifest "$neighbor" "$neighbor_checkout" "$((OFFSET + 1))"
+  printf 'TTL_HOURS=24\nEXPIRES_AT=%s\n' "$expired" >> "$MULTICA_DEV_HOME/envs/$neighbor/manifest.env"
+
+  cd "$renewal_checkout"
+  psql_log="$tmp_dir/psql-renewal.log"
+  status=0
+  PSQL_LOG="$psql_log" bash scripts/dev-env.sh up --components api --ttl 48 > "$out" 2>&1 || status=$?
+  [ "$status" -ne 0 ] || fail "renewal fixture unexpectedly started a backend"
+  require_contains "$out" "Migrations failed"
+  require_contains "$out" "Reusing environment $NAME"
+  if grep -Fq "DROP DATABASE IF EXISTS \"$DB_NAME\"" "$psql_log"; then
+    fail "renewing an expired environment dropped its database"
+  fi
+  [ ! -f "$MULTICA_DEV_HOME/envs/$neighbor/manifest.env" ] \
+    || fail "renewal prevented collecting another expired environment"
+  # shellcheck disable=SC1090
+  . "$manifest"
+  [ "$TTL_HOURS" = 48 ] && [ "$EXPIRES_AT" != "$expired" ] \
+    || fail "renewal did not update the recorded expiration"
+)
+
+# A setting the rewrite does not own can still win when the file is loaded
+# back; `up` must refuse rather than register the shared port.
+status=0
+oneline_up "$tmp_dir/override-checkout" BACKEND_PORT=8080 > "$out" 2>&1 || status=$?
+[ "$status" -ne 0 ] || fail "up registered an environment while BACKEND_PORT=8080 overrode the slot"
+require_contains "$out" "still resolves to: PORT=8080"
+if ls "$tmp_dir"/dev-override-checkout/envs/*/manifest.env >/dev/null 2>&1; then
+  fail "up wrote a manifest although the slot did not take effect"
+fi
+
+# A localhost upload or redirect URL follows the slot; one that names another
+# host is what someone configured, and stays as written like a ${...} line that
+# already resolves to the slot.
+assert_local_url() (
+  local label=$1 key=$2 env_lines=$3 shell_value=$4 want=$5 want_line=${6:-}
+  local checkout="$tmp_dir/local-url-$label" log="$tmp_dir/local-url-$label.env" backend frontend
+  local args=("GO_ENV_LOG=$log")
+  [ -z "$shell_value" ] || args+=("$key=$shell_value")
+  ONELINE_ENV="$env_lines" oneline_up "$checkout" "${args[@]}" > "$out" 2>&1 || true
+  grep -Fq "Migrations failed" "$out" || { sed 's/^/  /' "$out" >&2; fail "$label: up did not reach the migration"; }
+  # shellcheck disable=SC1090
+  backend="$(. "$tmp_dir/dev-local-url-$label"/envs/*/manifest.env && printf '%s' "$BACKEND_PORT")"
+  frontend=$((backend - 18080 + 13000))
+  want="${want//@BACKEND@/$backend}"
+  want="${want//@FRONTEND@/$frontend}"
+  grep -Fqx "$key=$want" "$log" || fail "$label: the api got $(grep "^$key=" "$log"), want $key=$want"
+  case "$want_line" in
+    "") ;;
+    -) ! grep -q "^$key=" "$checkout/.env" || fail "$label: up wrote $key into .env" ;;
+    *) grep -Fqx "$want_line" "$checkout/.env" || fail "$label: .env lost the line $want_line" ;;
+  esac
+)
+assert_local_url file-localhost LOCAL_UPLOAD_BASE_URL $'LOCAL_UPLOAD_BASE_URL=http://localhost:8080\n' "" \
+  "http://localhost:@BACKEND@"
+assert_local_url file-quoted-loopback LOCAL_UPLOAD_BASE_URL $'LOCAL_UPLOAD_BASE_URL="http://127.0.0.1:8080/"\n' "" \
+  "http://localhost:@BACKEND@"
+assert_local_url file-remote LOCAL_UPLOAD_BASE_URL $'LOCAL_UPLOAD_BASE_URL=https://files.example.test\n' "" \
+  "https://files.example.test" "LOCAL_UPLOAD_BASE_URL=https://files.example.test"
+assert_local_url file-localhost-path LOCAL_UPLOAD_BASE_URL $'LOCAL_UPLOAD_BASE_URL=http://localhost:9000/files\n' "" \
+  "http://localhost:9000/files" "LOCAL_UPLOAD_BASE_URL=http://localhost:9000/files"
+assert_local_url shell-remote LOCAL_UPLOAD_BASE_URL "" "https://cdn.example.test" "https://cdn.example.test" -
+# shellcheck disable=SC2016
+assert_local_url file-derived GOOGLE_REDIRECT_URI \
+  $'FRONTEND_ORIGIN=http://localhost:${FRONTEND_PORT}\nGOOGLE_REDIRECT_URI=${FRONTEND_ORIGIN}/auth/callback\n' "" \
+  "http://localhost:@FRONTEND@/auth/callback" 'GOOGLE_REDIRECT_URI=${FRONTEND_ORIGIN}/auth/callback'
+# FRONTEND_ORIGIN is appended below this line, so it still expands to make's :3000.
+# shellcheck disable=SC2016
+assert_local_url file-derived-early GOOGLE_REDIRECT_URI $'GOOGLE_REDIRECT_URI=${FRONTEND_ORIGIN}/auth/callback\n' "" \
+  "http://localhost:@FRONTEND@/auth/callback"
+
+# A fresh worktree's generated .env.worktree already names the slot, so `up`
+# adopts it without rewriting anything; make's :8080 upload URL must still go.
+worktree_checkout="$tmp_dir/worktree-checkout"
+worktree_env_log="$tmp_dir/worktree-go.env"
+ONELINE_WORKTREE=1 oneline_up "$worktree_checkout" GO_ENV_LOG="$worktree_env_log" > "$out" 2>&1 || true
+grep -Fq "Migrations failed" "$out" || { sed 's/^/  /' "$out" >&2; fail "worktree up did not reach the migration"; }
+[ -f "$worktree_checkout/.env.worktree" ] || fail "worktree up did not generate .env.worktree"
+(
+  # shellcheck disable=SC1090
+  . "$tmp_dir"/dev-worktree-checkout/envs/*/manifest.env
+  for line in "PORT=$BACKEND_PORT" "LOCAL_UPLOAD_BASE_URL=http://localhost:$BACKEND_PORT" \
+    "GOOGLE_REDIRECT_URI=http://localhost:$FRONTEND_PORT/auth/callback"; do
+    grep -Fqx "$line" "$worktree_env_log" \
+      || fail "the first worktree up launched with $(grep "^${line%%=*}=" "$worktree_env_log"), want $line"
+  done
+  grep -Fqx "LOCAL_UPLOAD_BASE_URL=http://localhost:$BACKEND_PORT" "$worktree_checkout/.env.worktree" \
+    || fail "the worktree .env.worktree does not pin LOCAL_UPLOAD_BASE_URL to the slot"
+)
+
+# A manifest that names the shared backend and database is never acted on:
+# destroy keeps `multica`, Desktop's 8080 profile and its daemon, and the
+# manifest so the leftover stays visible.
+write_manifest "poisoned-907" "$fake_checkout" 907
+printf 'BACKEND_PORT=8080\nDB_NAME=multica\nDATABASE_URL=%s\n' "$(slot_url multica)" \
+  >> "$MULTICA_DEV_HOME/envs/poisoned-907/manifest.env"
+shared_profile_dir="$MULTICA_DEV_PROFILES_HOME/desktop-localhost-8080"
+mkdir -p "$shared_profile_dir"
+shared_daemon="$(sleep 60 > /dev/null 2>&1 & printf '%s' "$!")"
+printf '%s\n' "$shared_daemon" > "$shared_profile_dir/daemon.pid"
+psql_log="$tmp_dir/psql-poisoned.log"
+status=0
+PSQL_LOG="$psql_log" dev_env destroy poisoned-907 --yes > "$out" 2>&1 || status=$?
+kill -0 "$shared_daemon" 2>/dev/null || fail "destroy stopped the daemon of Desktop's shared 8080 profile"
+kill "$shared_daemon" 2>/dev/null || true
+[ "$status" -ne 0 ] || fail "destroy reported success while refusing to drop the shared database"
+! grep -Fq "DROP DATABASE" "$psql_log" 2>/dev/null || fail "destroy dropped a database that is not the slot's: $(cat "$psql_log")"
+require_contains "$out" "refusing to drop database multica"
+require_contains "$out" "refusing to remove Desktop's CLI profile desktop-localhost-8080"
+require_contains "$out" "left Desktop's daemon for profile desktop-localhost-8080 alone"
+[ -d "$shared_profile_dir" ] || fail "destroy removed Desktop's shared 8080 profile"
+[ -f "$MULTICA_DEV_HOME/envs/poisoned-907/manifest.env" ] || fail "destroy discarded the poisoned manifest"
+rm -rf "$MULTICA_DEV_HOME/envs/poisoned-907" "$shared_profile_dir"
 
 # ---------------------------------------------------------------------------
 # Unknown names and components fail loudly instead of doing something else.
@@ -1218,131 +1214,86 @@ FAIL_DROP=1 dev_env destroy drop-fails-904 --yes > "$out" 2>&1 || status=$?
 require_contains "$out" "manifest and slot were kept"
 dev_env destroy drop-fails-904 --yes > "$out" 2>&1 || fail "retrying destroy after database recovery failed"
 
-# Fleet is cleaned BEFORE the database: a partial Fleet cleanup must keep the
-# manifest/slot and must not drop a database whose node containers still exist.
-write_manifest "fleet-fails-905" "$root_dir" 905
-: > "$DOCKER_LOG"
-: > "$PSQL_LOG"
-status=0
-FAKE_DOCKER_FAIL_RM=1 dev_env destroy fleet-fails-905 --yes > "$out" 2>&1 || status=$?
-[ "$status" -ne 0 ] || fail "destroy succeeded when Fleet cleanup failed"
-[ -f "$MULTICA_DEV_HOME/envs/fleet-fails-905/manifest.env" ] \
-  || fail "destroy discarded the manifest after Fleet cleanup failed"
-require_contains "$out" "Fleet cleanup failed"
-if grep -Fq 'DROP DATABASE' "$PSQL_LOG"; then
-  fail "destroy dropped the database before Fleet cleanup succeeded"
-fi
-dev_env destroy fleet-fails-905 --yes > "$out" 2>&1 \
-  || fail "retrying destroy after Fleet recovery failed"
-[ ! -d "$MULTICA_DEV_HOME/envs/fleet-fails-905" ] \
-  || fail "retried destroy left the environment directory behind"
-
 # ---------------------------------------------------------------------------
-# An unreachable Docker daemon is not "nothing to clean": Fleet owns node
-# containers, volumes and networks outside Compose, so dropping the database
-# now would discard the only record that could ever remove them. destroy must
-# fail closed, keep the manifest and slot, and succeed once Docker answers.
+# Without psql, `up` creates the database through the shared compose container,
+# so destroy has to drop it there too, or every destroy on such a machine leaks
+# its slot database.
 # ---------------------------------------------------------------------------
-write_manifest "docker-down-912" "$root_dir" 912 "docker_down_ns"
-: > "$DOCKER_LOG"
-: > "$PSQL_LOG"
-status=0
-( export FAKE_DOCKER_UNAVAILABLE=1; dev_env destroy docker-down-912 --yes > "$out" 2>&1 ) || status=$?
-[ "$status" -ne 0 ] || fail "destroy succeeded while Docker was unreachable"
-[ -f "$MULTICA_DEV_HOME/envs/docker-down-912/manifest.env" ] \
-  || fail "destroy discarded the manifest while Docker was unreachable"
-if grep -Fq 'DROP DATABASE' "$PSQL_LOG"; then
-  fail "destroy dropped the database while Docker was unreachable"
-fi
-require_contains "$out" "Docker is unreachable"
-require_contains "$out" "manifest and slot were kept"
-dev_env destroy docker-down-912 --yes > "$out" 2>&1 \
-  || fail "retrying destroy after Docker recovered failed"
-[ ! -d "$MULTICA_DEV_HOME/envs/docker-down-912" ] \
-  || fail "retried destroy left the Docker-unreachable environment behind"
+no_psql_path=""
+IFS=: read -ra path_dirs <<< "$PATH"
+for dir in "${path_dirs[@]}"; do
+  [ "$dir" != "$fake_bin" ] || continue
+  if [ -e "$dir/psql" ]; then
+    shadow="$tmp_dir/no-psql/$(printf '%s' "$dir" | cksum | cut -d' ' -f1)"
+    mkdir -p "$shadow"
+    for exe in "$dir"/*; do [ "${exe##*/}" = psql ] || ln -sf "$exe" "$shadow/"; done
+    dir=$shadow
+  fi
+  no_psql_path="${no_psql_path:+$no_psql_path:}$dir"
+done
+docker_bin="$tmp_dir/docker-bin"
+mkdir -p "$docker_bin"
+cat > "$docker_bin/docker" <<'EOF'
+#!/usr/bin/env bash
+[ -z "${DOCKER_LOG:-}" ] || printf '%s\n' "$*" >> "$DOCKER_LOG"
+[ "${DOCKER_POSTGRES_UP:-1}" = 1 ] || { echo 'service "postgres" is not running' >&2; exit 1; }
+case " $* " in
+  *" exec -T postgres psql "*"DROP DATABASE "*) exit 0 ;;
+  *" exec -T postgres psql "*) printf '1\n' ;;
+  *) exit 1 ;;
+esac
+EOF
+chmod +x "$docker_bin/docker"
+no_psql_dev_env() {
+  PATH="$docker_bin:$no_psql_path" bash "$root_dir/scripts/dev-env.sh" "$@"
+}
+PATH="$docker_bin:$no_psql_path" command -v psql >/dev/null 2>&1 \
+  && fail "the no-psql PATH still resolves psql"
 
-# A manifest from before Fleet existed records no namespace, but an unreachable
-# daemon can still hide network-labelled resources; it takes the same path.
-write_manifest "docker-down-legacy-913" "$root_dir" 913
-: > "$PSQL_LOG"
+docker_log="$tmp_dir/docker-no-psql.log"
+write_manifest "no-psql-908" "$root_dir" 908
 status=0
-( export FAKE_DOCKER_UNAVAILABLE=1; dev_env destroy docker-down-legacy-913 --yes > "$out" 2>&1 ) || status=$?
-[ "$status" -ne 0 ] || fail "destroy succeeded for a pre-Fleet manifest while Docker was unreachable"
-[ -f "$MULTICA_DEV_HOME/envs/docker-down-legacy-913/manifest.env" ] \
-  || fail "destroy discarded a pre-Fleet manifest while Docker was unreachable"
-if grep -Fq 'DROP DATABASE' "$PSQL_LOG"; then
-  fail "destroy dropped the database for a pre-Fleet manifest while Docker was unreachable"
-fi
-dev_env destroy docker-down-legacy-913 --yes > "$out" 2>&1 \
-  || fail "retrying destroy of a pre-Fleet manifest after Docker recovered failed"
-[ ! -d "$MULTICA_DEV_HOME/envs/docker-down-legacy-913" ] \
-  || fail "retried destroy left the pre-Fleet environment behind"
+DOCKER_POSTGRES_UP=0 DOCKER_LOG="$docker_log" no_psql_dev_env destroy no-psql-908 --yes > "$out" 2>&1 || status=$?
+[ "$status" -ne 0 ] || fail "destroy succeeded with neither psql nor the PostgreSQL container"
+require_contains "$out" "psql not found and the shared PostgreSQL container is not reachable"
+[ -f "$MULTICA_DEV_HOME/envs/no-psql-908/manifest.env" ] \
+  || fail "destroy discarded the manifest while the database was left in place"
+! grep -Fq "DROP DATABASE" "$docker_log" || fail "destroy tried to drop through a container that is not running"
+
+: > "$docker_log"
+DOCKER_LOG="$docker_log" no_psql_dev_env destroy no-psql-908 --yes > "$out" 2>&1 \
+  || { sed 's/^/  /' "$out" >&2; fail "destroy without psql did not drop the database through the container"; }
+grep -Fq "exec -T postgres psql -U multica -d postgres -v ON_ERROR_STOP=1 -c DROP DATABASE IF EXISTS \"multica_dev_env_test_908\" WITH (FORCE)" "$docker_log" \
+  || fail "destroy without psql did not drop the slot database in the container: $(cat "$docker_log")"
+[ ! -d "$MULTICA_DEV_HOME/envs/no-psql-908" ] || fail "destroy without psql kept the manifest after dropping the database"
+
+# The container only serves localhost:5432; a database elsewhere is not its to drop.
+write_manifest "no-psql-remote-909" "$root_dir" 909
+sed -i.bak 's#@localhost:5432/#@db.example.com:5432/#' "$MULTICA_DEV_HOME/envs/no-psql-remote-909/manifest.env"
+: > "$docker_log"
+status=0
+DOCKER_LOG="$docker_log" no_psql_dev_env destroy no-psql-remote-909 --yes > "$out" 2>&1 || status=$?
+[ "$status" -ne 0 ] || fail "destroy without psql reported success for a remote database"
+[ ! -s "$docker_log" ] || fail "destroy dropped a remote environment's database through the local container: $(cat "$docker_log")"
+[ -f "$MULTICA_DEV_HOME/envs/no-psql-remote-909/manifest.env" ] || fail "destroy discarded the remote environment's manifest"
+rm -rf "$MULTICA_DEV_HOME/envs/no-psql-remote-909"
 
 # ---------------------------------------------------------------------------
 # destroy consumes the manifest: the slot is free afterwards, which is what
-# makes the registry an allocator rather than a second place to leak. It also
-# removes this environment's Fleet compose project and namespace-scoped
-# resources. The recorded namespace wins over the directory basename.
+# makes the registry an allocator rather than a second place to leak.
 # ---------------------------------------------------------------------------
-: > "$DOCKER_LOG"
-: > "$PSQL_LOG"
 dev_env destroy probe-901 --yes > "$out" 2>&1 || fail "destroy must succeed"
-require_contains "$DOCKER_LOG" "-p multica-fleet-probe_ns rm -sf fleet"
-require_contains "$DOCKER_LOG" "label=multica.fleet.namespace=probe_ns"
-require_contains "$PSQL_LOG" "DROP DATABASE"
 [ ! -d "$MULTICA_DEV_HOME/envs/probe-901" ] || fail "destroy left the environment directory behind"
-[ ! -e "$tmp_dir/checkout/.dev/fleet-secret" ] \
-  || fail "destroy created the Fleet secret (read-only verb)"
 
 dev_env list > "$out" 2>&1 || fail "list must succeed after destroy"
 if grep -Fq "probe-901" "$out"; then
   fail "destroyed environment is still listed"
 fi
 
-# ---------------------------------------------------------------------------
-# A manifest created before Fleet has no namespace. destroy must then derive it
-# from that environment's DIR, never from the namespace the invoking checkout
-# exports (make includes .env.worktree and exports its variables).
-# ---------------------------------------------------------------------------
-write_manifest "orphan-ns-907" "$tmp_dir/deleted-checkout-907" 907
-: > "$DOCKER_LOG"
-: > "$PSQL_LOG"
-MULTICA_LOCAL_FLEET_NAMESPACE=caller_checkout \
-  dev_env destroy orphan-ns-907 --yes > "$out" 2>&1 \
-  || fail "destroy of a namespace-less manifest failed"
-require_contains "$DOCKER_LOG" "-p multica-fleet-deleted_checkout_907 rm -sf fleet"
-require_contains "$DOCKER_LOG" "label=multica.fleet.namespace=deleted_checkout_907"
-if grep -Fq 'namespace=caller_checkout' "$DOCKER_LOG"; then
-  fail "destroy used the caller checkout's Fleet namespace"
-fi
-if grep -Fq 'multica-fleet-caller_checkout' "$DOCKER_LOG"; then
-  fail "destroy used the caller checkout's Fleet compose project"
-fi
-[ ! -d "$MULTICA_DEV_HOME/envs/orphan-ns-907" ] \
-  || fail "destroy left the inherited-namespace environment behind"
-
 # Declining the confirmation is a successful no-op, not a failure.
 printf 'n\n' | dev_env destroy orphan-902 > "$out" 2>&1 || fail "declining destroy must exit 0"
 require_contains "$out" "Cancelled."
 [ -d "$MULTICA_DEV_HOME/envs/orphan-902" ] || fail "declined destroy removed the environment anyway"
-
-# ---------------------------------------------------------------------------
-# gc shells out to destroy for every orphaned environment. Each one must be
-# cleaned under its own namespace/project even though the invoking checkout
-# exports its own MULTICA_LOCAL_FLEET_NAMESPACE.
-# ---------------------------------------------------------------------------
-write_manifest "gc-ns-909" "$tmp_dir/gc-deleted-909" 909
-: > "$DOCKER_LOG"
-: > "$PSQL_LOG"
-MULTICA_LOCAL_FLEET_NAMESPACE=caller_checkout dev_env gc > "$out" 2>&1 \
-  || fail "gc of orphaned environments failed"
-require_contains "$out" "gc-ns-909"
-require_contains "$DOCKER_LOG" "-p multica-fleet-gc_deleted_909 rm -sf fleet"
-require_contains "$DOCKER_LOG" "label=multica.fleet.namespace=gc_deleted_909"
-if grep -Fq 'caller_checkout' "$DOCKER_LOG"; then
-  fail "gc cleaned resources under the invoking checkout's Fleet namespace"
-fi
-[ ! -d "$MULTICA_DEV_HOME/envs/gc-ns-909" ] || fail "gc left the orphaned environment behind"
 
 # ---------------------------------------------------------------------------
 # uutils mkdir (Ubuntu 26.04) reports success to a caller that lost the race
