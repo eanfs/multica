@@ -1,0 +1,8 @@
+fix(sync): drop remaining Fleet references from backend files
+
+The merge left Fleet hooks in files upstream never touched: the daemon gateway's
+`LocalFleetIdentityFromContext` check, `Config.LocalFleetEnabled`, the
+`refuseFleetManagedRuntime` guards in the runtime handlers, the fleet columns in
+`queries/runtime.sql` and its generated code, and the claim-decision guard.
+Take the upstream version for each so the removed feature leaves no dangling
+symbols.

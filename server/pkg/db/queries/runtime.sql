@@ -182,19 +182,6 @@ SET custom_name = @custom_name, updated_at = now()
 WHERE id = @id
 RETURNING *;
 
--- name: SetAgentRuntimeFleetManaged :exec
--- Server-written provenance for a runtime registered by a local Fleet node.
--- Deliberately kept out of both registration upserts: a daemon re-registering
--- the same row must not clear (or forge) these columns. Only DaemonRegister,
--- after a verified mcn_ credential supplied an instance record, calls this.
--- A Fleet node runs one runtime on one host with a single workspace root, so
--- the runtime-wide cap is pinned to 1 when the node registers. That cap is
--- enforced by the claim path (max_concurrent_tasks), not by the daemon.
-UPDATE agent_runtime
-SET managed_by = @managed_by, fleet_node_id = @fleet_node_id,
-    max_concurrent_tasks = @max_concurrent_tasks, updated_at = now()
-WHERE id = @id;
-
 -- name: UpdateAgentRuntimeCustomNameByDaemon :many
 -- Machine-level rename (MUL-4217): applies one custom name to every runtime
 -- sharing a daemon_id in the workspace, since a single machine hosts one
@@ -664,7 +651,6 @@ WHERE id = $1;
 -- efficiency filter rather than the correctness boundary.
 SELECT id FROM agent_runtime
 WHERE status = 'offline'
-  AND managed_by <> 'local_fleet'
   AND last_seen_at < now() - make_interval(secs => @stale_seconds::double precision)
   AND NOT EXISTS (
     SELECT 1 FROM runtime_profile p
@@ -697,7 +683,6 @@ SELECT EXISTS (
   SELECT 1 FROM agent_runtime
   WHERE agent_runtime.id = @id
     AND status = 'offline'
-    AND managed_by <> 'local_fleet'
     AND last_seen_at < now() - make_interval(secs => @stale_seconds::double precision)
     AND NOT EXISTS (
       SELECT 1 FROM runtime_profile p
