@@ -1,5 +1,6 @@
 import { beforeEach, expect, it, vi } from "vitest";
-import { fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { Toaster, toast } from "sonner";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { ReactNode } from "react";
@@ -31,6 +32,7 @@ vi.mock("@multica/core/api", () => ({
 
 vi.mock("@multica/core/hooks", () => ({ useWorkspaceId: () => "ws" }));
 vi.mock("@multica/core/paths", () => ({
+  issueRouteRef: (issue: { id: string; identifier?: string | null }) => issue.identifier || issue.id,
   useWorkspacePaths: () => ({
     issueDetail: (id: string) => `/ws/issues/${id}`,
   }),
@@ -100,6 +102,7 @@ function mount() {
   );
 }
 beforeEach(() => {
+  toast.dismiss();
   queries = [];
   rowLinks.length = 0;
   rows = ["a", "b"].map((id) => ({
@@ -180,7 +183,7 @@ it("shows consumed running work separately from its off state and keeps transcri
   // A rule that is already off is not part of batch selection.
   expect(within(row).queryByRole("checkbox")).toBeNull();
   fireEvent.click(within(row).getByText("Issue a"));
-  expect(rowLinks).toEqual(["/ws/issues/issue-a"]);
+  expect(rowLinks).toEqual(["/ws/issues/DEV-a"]);
 });
 
 it("confirms batch consequences and retains only failed selections for retry", async () => {
@@ -312,6 +315,36 @@ it("lists the sub-issue system rule with its source and turns it off per issue",
   expect(within(row).queryByRole("checkbox")).toBeNull();
   fireEvent.click(within(row).getByRole("switch"));
   await waitFor(() => expect(updateSystem).toHaveBeenCalledWith("parent", "child_done", { enabled: false }));
+});
+
+it("shows a system rule save failure after leaving the wakeup list", async () => {
+  let rejectRequest!: (error: Error) => void;
+  updateSystem.mockReset().mockReturnValueOnce(new Promise((_, reject) => { rejectRequest = reject; }));
+  rows = [systemRow()];
+  renderWithI18n(<Toaster />);
+  const view = mount();
+  const row = await screen.findByRole("row", { name: /Parent issue/ });
+  fireEvent.click(within(row).getByRole("switch"));
+  await waitFor(() => expect(updateSystem).toHaveBeenCalled());
+  view.unmount();
+
+  await act(async () => { rejectRequest(new Error("offline")); });
+
+  expect(await screen.findByText("Could not save the system rule.")).toBeVisible();
+});
+
+it("shows a disable failure after leaving the wakeup list", async () => {
+  let rejectRequest!: (error: Error) => void;
+  disable.mockReturnValueOnce(new Promise((_, reject) => { rejectRequest = reject; }));
+  renderWithI18n(<Toaster />);
+  const view = mount();
+  fireEvent.click(await screen.findByRole("switch", { name: "Wakeup for Agent a" }));
+  await waitFor(() => expect(disable).toHaveBeenCalled());
+  view.unmount();
+
+  await act(async () => { rejectRequest(new Error("offline")); });
+
+  expect(await screen.findByText("Could not turn off wakeup")).toBeVisible();
 });
 
 it("shows who created a rule and how often it ran this week", async () => {

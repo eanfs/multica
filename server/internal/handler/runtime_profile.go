@@ -11,6 +11,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/multica-ai/multica/server/internal/agentsecret"
 	"github.com/multica-ai/multica/server/internal/middleware"
 	"github.com/multica-ai/multica/server/internal/service"
 	"github.com/multica-ai/multica/server/pkg/agent"
@@ -101,6 +102,11 @@ func marshalFixedArgs(args []string) ([]byte, error) {
 			return nil, errors.New("fixed_args entries cannot contain NUL bytes")
 		}
 		clean = append(clean, a)
+	}
+	// Every agent on the runtime inherits these and any member can read the
+	// profile, so a credential here has no owner and no redaction.
+	if i := agentsecret.FirstSecretArg(clean); i >= 0 {
+		return nil, fmt.Errorf("fixed_args[%d] looks like a credential; pass credentials through the agent's environment variables instead", i)
 	}
 	return json.Marshal(clean)
 }
@@ -600,22 +606,6 @@ func (h *Handler) DeleteRuntimeProfile(w http.ResponseWriter, r *http.Request) {
 	if profileMissing && len(runtimeIDs) == 0 {
 		writeError(w, http.StatusNotFound, "runtime profile not found")
 		return
-	}
-	// The profile cascade is a bulk runtime delete. A fleet-managed instance is
-	// owned by its node's lifecycle, so refuse the whole cascade rather than
-	// leaving a half-managed profile behind: the node deletes its own runtime
-	// from the Cloud Runtime page and the profile can be retired afterwards.
-	if len(runtimeIDs) > 0 {
-		runtimes, err := qtx.GetAgentRuntimes(r.Context(), runtimeIDs)
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, "failed to check runtime ownership")
-			return
-		}
-		for _, rt := range runtimes {
-			if refuseFleetManagedRuntime(w, rt) {
-				return
-			}
-		}
 	}
 	for _, runtimeID := range runtimeIDs {
 		if _, err := qtx.ListUserAgentsByRuntimeForUpdate(r.Context(), runtimeID); err != nil {
